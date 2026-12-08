@@ -18,9 +18,11 @@
 #define UDPSERVER_HEADER
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstdint>
+#include <deque>
 #include <cstring> // std::strerror e memset
 #include <iostream>
 #include <mutex>
@@ -130,7 +132,7 @@ namespace ns_udp_server {
             std::string error_code_str;
 
         #if defined _WIN64 || _WIN32
-            LPVOID lpBuffer;
+            LPVOID lpBuffer = nullptr;
             const DWORD err = GetLastError();
 
             FormatMessage(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
@@ -388,8 +390,26 @@ namespace ns_udp_server {
          * @param next_ptr_ [out] Update adress to write next data
          */
         void advance_write_pointer( const std::size_t& _bytes_len, uint8_t*& next_ptr_ ) {
-            moffsets.update_offsets(_bytes_len);
-            mdata = mdata + _bytes_len;
+            std::lock_guard<std::mutex> lock(mmtx_packets);
+            const std::size_t current_offset =
+                (mdata - mdata_base) & THRESHOLD_INDEX;
+            const std::size_t next_offset =
+                (current_offset + _bytes_len) & THRESHOLD_INDEX;
+
+            if (_bytes_len > 0) {
+                packet_offset packet;
+                packet.mbegin = current_offset;
+                packet.mend =
+                    (current_offset + _bytes_len - 1) & THRESHOLD_INDEX;
+                packet.msize = _bytes_len;
+
+                if (mpackets.size() >= MAX_PACKETS) {
+                    mpackets.pop_front();
+                }
+                mpackets.push_back(packet);
+            }
+
+            mdata = mdata_base + next_offset;
             next_ptr_ = mdata;
         }
 
@@ -399,12 +419,7 @@ namespace ns_udp_server {
          * @param output_buffer_ [out] Vector or string where the packet payload will be copied.
          */
         void get_last_packet_async( std::vector<uint8_t>& output_buffer_ ) {
-            std::thread thr = std::thread([&]() {
-                get_last_packet( output_buffer_ );
-            });
-            if ( thr.joinable() ) {
-                thr.join();
-            }
+            get_last_packet(output_buffer_);
         }
 
         /**
@@ -413,14 +428,8 @@ namespace ns_udp_server {
          * @param output_buffer_ [out] Vector or string where the packet payload will be copied.
          */
         void get_last_packet_sync( std::vector<uint8_t>& output_buffer_ ) {
-            ///< Waiting unti the packet has been received
-            waiting_packet_received() ;
-            std::thread thr = std::thread([&]() {
-                get_last_packet( output_buffer_ );
-            });
-            if ( thr.joinable() ) {
-                thr.join();
-            }
+            waiting_packet_received();
+            get_last_packet(output_buffer_);
         }
 
         /**
@@ -430,6 +439,37 @@ namespace ns_udp_server {
             std::unique_lock<std::mutex> lck_fp( mmtx_packet_received );
             mpacket_received = true;
             mcv_packet_received.notify_one();
+        }
+
+        void wake_packet_waiters() {
+            std::unique_lock<std::mutex> lck_fp(mmtx_packet_received);
+            mwake_waiters.store(true, std::memory_order_relaxed);
+            mcv_packet_received.notify_all();
+        }
+
+        void reset_packet_waiters() {
+            {
+                std::lock_guard<std::mutex> packet_lock(mmtx_packets);
+                mpackets.clear();
+            }
+            std::unique_lock<std::mutex> lck_fp(mmtx_packet_received);
+            mwake_waiters.store(false, std::memory_order_relaxed);
+            mpacket_received = false;
+        }
+
+        void notify_empty_packet_received() {
+            {
+                std::lock_guard<std::mutex> lock(mmtx_packets);
+                packet_offset packet;
+                packet.mbegin = 0;
+                packet.mend = 0;
+                packet.msize = 0;
+                if (mpackets.size() >= MAX_PACKETS) {
+                    mpackets.pop_front();
+                }
+                mpackets.push_back(packet);
+            }
+            notify_packet_received();
         }
 
         /**
@@ -443,11 +483,23 @@ namespace ns_udp_server {
          */
         void waiting_packet_received() {
             std::unique_lock<std::mutex> lck_fp( mmtx_packet_received );
-            mcv_packet_received.wait(lck_fp, [this] { return mpacket_received; });
+            mcv_packet_received.wait(lck_fp, [this] {
+                if (mwake_waiters.load(std::memory_order_relaxed)) {
+                    return true;
+                }
+                std::lock_guard<std::mutex> packet_lock(mmtx_packets);
+                return mpacket_received || !mpackets.empty();
+            });
             mpacket_received = false;
         }
 
         private :
+
+        struct packet_offset {
+            std::size_t mbegin = 0;
+            std::size_t mend = 0;
+            std::size_t msize = 0;
+        };
 
         /**
          * @brief Chronological history tracking the real size of each received packet.
@@ -623,9 +675,6 @@ namespace ns_udp_server {
             if (mh_map && (mh_map != INVALID_HANDLE_VALUE) ) {
                 ::CloseHandle(mh_map);
             }
-            if ( mdata ) {
-                ::VirtualFree(mdata, 0, MEM_RELEASE);
-            }
         #endif
 
         #if defined __linux__ || __unix__
@@ -650,24 +699,36 @@ namespace ns_udp_server {
          * @param[out] output_buffer Vector or string where the packet payload will be copied.
          */
         void get_last_packet(std::vector<uint8_t>& output_buffer_) {
-            offset target_offset = moffsets;
-            // Out of Lock Execution: Perform the actual memory copy (De-deferred Copy).
-            // The ingestion thread can now safely write to other regions of mdata in parallel.
-            size_t packet_size = 0;
-            if (target_offset.get_end() >= target_offset.get_begin() ) {
-                // Scenario A: The packet data is linear and contiguous
-                packet_size = (target_offset.get_end() - target_offset.get_begin()) + 1;
-                output_buffer_.resize(packet_size);
-                std::memcpy(output_buffer_.data(), (mdata_base+target_offset.get_begin()), packet_size);
+            std::lock_guard<std::mutex> lock(mmtx_packets);
+
+            if (mpackets.empty()) {
+                output_buffer_.clear();
+                return;
+            }
+
+            const packet_offset target_offset = mpackets.front();
+            mpackets.pop_front();
+
+            if (target_offset.msize == 0) {
+                output_buffer_.clear();
+                return;
+            }
+
+            output_buffer_.resize(target_offset.msize);
+            if (target_offset.mend >= target_offset.mbegin) {
+                std::memcpy(output_buffer_.data(),
+                            mdata_base + target_offset.mbegin,
+                            target_offset.msize);
             } else {
-                // Scenario B: The packet data wrapped around the circular memory ceiling
-                size_t first_part = MAX_NUM_BYTES - target_offset.get_begin();
-                size_t second_part = target_offset.get_end() + 1;
-                packet_size = first_part + second_part;
-                
-                output_buffer_.resize(packet_size);
-                std::memcpy(output_buffer_.data(), (mdata_base+target_offset.get_begin()), first_part);
-                std::memcpy(output_buffer_.data() + first_part, mdata_base, second_part);
+                const std::size_t first_part =
+                    MAX_NUM_BYTES - target_offset.mbegin;
+                const std::size_t second_part = target_offset.mend + 1;
+                std::memcpy(output_buffer_.data(),
+                            mdata_base + target_offset.mbegin,
+                            first_part);
+                std::memcpy(output_buffer_.data() + first_part,
+                            mdata_base,
+                            second_part);
             }
         }
 
@@ -698,9 +759,14 @@ namespace ns_udp_server {
     #endif
 
         /**
-         * @brief **THREAD-SAFE** Storing the offset information for the last packet packet.
+         * @brief FIFO queue of packet offsets still pending to be consumed.
          */
-        offset moffsets;
+        std::deque<packet_offset> mpackets;
+
+        /**
+         * @brief Serializes ring pointer movement, packet commits and packet copies.
+         */
+        mutable std::mutex mmtx_packets;
 
         /**
          * @brief Mutex to synchronize status and operations on the very first packet.
@@ -716,6 +782,11 @@ namespace ns_udp_server {
          * @brief Flag indicating whether the first packet has been received.
          */
         bool mpacket_received = false;
+
+        /**
+         * @brief Wakes synchronous readers during server shutdown.
+         */
+        std::atomic<bool> mwake_waiters{false};
 
     }; // class ring_buffer
 
@@ -808,9 +879,18 @@ namespace ns_udp_server {
             // if ( (curr_status == SERVER_STATUS::INIT) || (curr_status == SERVER_STATUS::STOP ) ) {
             if ( (curr_status != SERVER_STATUS::START) && (curr_status != SERVER_STATUS::RUNNING) ) {
                 mstatus.store(SERVER_STATUS::START);
-                open_socket();
-                bind_socket();
-                receive_from();
+                try {
+                    open_socket();
+                    bind_socket();
+                    mring_buffer.reset_packet_waiters();
+                    receive_from();
+                }
+                catch (...) {
+                    mstatus.store(SERVER_STATUS::STOP);
+                    close_socket();
+                    mstatus.store(SERVER_STATUS::INIT);
+                    throw;
+                }
             }
             else {
                 throw udp_server_error( "Called \"udp_server::start()\" already start");
@@ -822,6 +902,7 @@ namespace ns_udp_server {
          */
         void stop() {
             SERVER_STATUS old_status = mstatus.exchange(SERVER_STATUS::STOP, std::memory_order_seq_cst);
+            mring_buffer.wake_packet_waiters();
             switch ( old_status ) {
                 case ( SERVER_STATUS::STOP ) :
                 case ( SERVER_STATUS::INIT ) : {
@@ -1047,12 +1128,20 @@ namespace ns_udp_server {
                     if ( errno == 9 || errno == 4 ) {
                         run = false;
                     }
+                    else if (errno == EINTR) {
+                        continue;
+                    }
                 }
             #endif
 
                 if ( num_bytes_rx >= 0 ) {
-                    mring_buffer.advance_write_pointer( num_bytes_rx, write_ptr ) ;
-                    mring_buffer.notify_packet_received();
+                    if (num_bytes_rx == 0) {
+                        mring_buffer.notify_empty_packet_received();
+                    }
+                    else {
+                        mring_buffer.advance_write_pointer( num_bytes_rx, write_ptr ) ;
+                        mring_buffer.notify_packet_received();
+                    }
                 }
                 else { // num_bytes_rx < 0
                     mring_buffer.notify_packet_received();
