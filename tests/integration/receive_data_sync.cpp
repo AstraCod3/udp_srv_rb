@@ -5,7 +5,7 @@
  * @author AstraCod3
  * @date July 01, 2026
  * @version 0.0.1
- * 
+ *
  * @note Ensure that this source file header is included in the implementation file.
  * @warning
  * @see
@@ -64,7 +64,7 @@ namespace ns_receive_data_sync {
             err_sock = true;
         }
     #endif
-    #if defined __linux__ || defined __unix__ 
+    #if defined __linux__ || defined __unix__
         ssize_t num_bytes_tx = 0;
         int client_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
         if (client_fd < 0 ) {
@@ -90,7 +90,7 @@ namespace ns_receive_data_sync {
                                 0,
                                 (struct sockaddr*)&server_addr,
                                 sizeof(server_addr));
-   
+
         if ( num_bytes_tx < 0 ) {
             std::cerr << "[TEST] ERROR sendto FAILED!\n";
         #if defined _WIN32 || _WIN64
@@ -98,22 +98,22 @@ namespace ns_receive_data_sync {
             client_fd = INVALID_SOCKET;
             WSACleanup();
         #endif
-        
-        #if defined __linux__ || defined __unix__ 
+
+        #if defined __linux__ || defined __unix__
             ::close( client_fd);
             client_fd = -1;
         #endif
 
             return;
-        }    
+        }
 
     #if defined _WIN32 || _WIN64
         ::closesocket(client_fd);
         client_fd = INVALID_SOCKET;
         WSACleanup();
     #endif
-    
-    #if defined __linux__ || defined __unix__ 
+
+    #if defined __linux__ || defined __unix__
         ::close( client_fd);
         client_fd = -1;
     #endif
@@ -135,16 +135,14 @@ namespace ns_receive_data_sync {
             });
 
 
-            std::string sent_payload = "";
             std::thread send_thread([&]() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
                 for ( int cnt_pcks = 0; cnt_pcks < NUM_PACKETS; cnt_pcks++ ) {
-                    sent_payload = "Hello_UDP_RingBuffer [" + std::to_string(cnt_pcks) + "]";
+                    std::string sent_payload =
+                        "Hello_UDP_RingBuffer [" + std::to_string(cnt_pcks) + "]";
                     std::cout << "[TEST] --->> Sending packet size : " << sent_payload.size() << std::endl;
                     std::cout << "[TEST] --->> Sending packet: \"" << sent_payload << "\"\n";
                     send_packet(sent_payload);
-                    sent_payload.clear();
-                    sent_payload = "";
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 }
             });
@@ -155,20 +153,21 @@ namespace ns_receive_data_sync {
             for ( int cnt_pcks = 0; cnt_pcks < NUM_PACKETS; cnt_pcks++ ) {
                 std::vector< uint8_t > last_packet;
                 std::cout << "[TEST] waiting receive packet\n";
-                server.get_last_packet_async(last_packet); 
-            
+                server.get_last_packet_sync(last_packet);
+
                 size_t bytes_received = last_packet.size();
                 str_last_packet.append(last_packet.begin(), last_packet.begin() + bytes_received);
                 str_last_packet.erase(
                     std::remove(str_last_packet.begin(), str_last_packet.end(), '\0'),
                     str_last_packet.end()
                 );
+                const std::string expected_payload =
+                    "Hello_UDP_RingBuffer [" + std::to_string(cnt_pcks) + "]";
                 std::cout << "[TEST] <<--- Received packet size : " << last_packet.size() << std::endl;
                 std::cout << "[TEST] <<--- Packet fetched from server: \"" << str_last_packet << "\"\n";
-                assert(str_last_packet == sent_payload && "ERROR: Fetched packet mismatch!");
+                assert(str_last_packet == expected_payload && "ERROR: Fetched packet mismatch!");
                 std::cout << "[TEST] Verification of get_last_packet(): PASSED" << std::endl;
                 cnt_pck++;
-                sent_payload.clear();
                 str_last_packet.clear();
                 str_last_packet = "";
             }
@@ -198,7 +197,7 @@ namespace ns_receive_data_sync {
         return EXIT_SUCCESS;
     }
 
-} // ns_receive_data_sync 
+} // ns_receive_data_sync
 
 /**
  * @brief

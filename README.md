@@ -14,7 +14,8 @@ A multi-platform (Linux/Unix, Windows) **header-only C++ module** developed with
 
 * **Header-Only Solution**: Just include `udp_server.hpp` in your project. No external compilation, linking, or complex build systems required.
 * **Cross-Platform**: Full native support for both Windows (Winsock) and Linux/Unix sockets under a unified API.
-* **Automated Packet Management**: Uses an internal, thread-safe ring buffer (`ring_buffer`) to queue and synchronize incoming data automatically under the hood.
+* **Packet Queue**: Uses an internal, thread-safe ring buffer (`ring_buffer`) with FIFO packet retrieval. The queue retains up to 4 packets.
+* **Mirrored Memory**: Uses virtual-memory mirroring on Linux/Unix and Windows to support packet wrap-around without copying the payload across the ring boundary.
 * **Robust Exception Handling**: Includes a specialized `udp_server_error` class to catch and manage socket or synchronization errors predictably.
 * **Clean Architecture**: Everything is safely isolated inside the `ns_udp_server` namespace to avoid naming conflicts.
 
@@ -32,38 +33,44 @@ Follow these steps to integrate and manage in your application:
 2. **Create object udp server**
    Instantiate the server object by passing the local port as an argument to constructor
    ```cpp
-   ns_udp_server::udp_server my_udp_server(1581)
+   ns_udp_server::udp_server my_udp_server(1581);
+   ```
 
 3. **Start the udp server**
-   Call the `start()` function to initialize the server
+   Call `start()` inside a dedicated thread. This function creates the socket, binds the port, and remains in the blocking receive loop until the server is stopped.
    ```cpp
-   my_udp_server.start();
+   std::thread server_thread([&my_udp_server]() {
+       my_udp_server.start();
+   });
    ```
-   > ⚠️ **Note:** This function must be called first and is **BLOCKING**.
+   > ⚠️ **Note:** `start()` must be called only once while the server is in `INIT` or `STOP` state.
 
-4. **Get Data** 
-   Call the `get_last_packet_async()` function to retrieve the last message from UDP server in NON-BLOCKING mode.
+4. **Get data**
+   Call `get_last_packet_async()` to remove and copy the oldest queued packet without blocking.
    ```cpp
    std::vector<uint8_t> last_packet;
    my_udp_server.get_last_packet_async( last_packet );
    ```
-   > ⚡ **Note:** This function is **NON BLOCKING** and retuns `0` until the first packet arrives.
+   > ⚡ If no packet is queued, `last_packet` is cleared and becomes empty.
 
    **Alternative:**
 
-   Call the `get_last_packet_sync()` function to retrieve the last message from UDP server in BLOCKING mode.
+   Call `get_last_packet_sync()` to wait until the next packet becomes available or server shutdown wakes the waiting thread.
    ```cpp
    std::vector<uint8_t> last_packet;
    my_udp_server.get_last_packet_sync( last_packet );
    ```
-   > ⚡ **Note:** This function is **BLOCKING** until a new packet arrives.
+   > ⚡ If shutdown is requested before a packet arrives, this function returns with an empty vector.
 
-6. **Stop the udp server**
-   After calling `stop()` to safely shut down the UDP server:
+5. **Stop the udp server**
+   Request shutdown and then join the server thread:
    ```cpp
    my_udp_server.stop();
+   if (server_thread.joinable()) {
+       server_thread.join();
+   }
    ```
-   > ⚠️ **Note:** This function is **BLOCKING**.
+   > ⚠️ `stop()` updates the server state and sends a local UDP wake-up datagram to unblock `recvfrom()`. Join the thread to wait for complete server-loop termination.
 
 ---
 

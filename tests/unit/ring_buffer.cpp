@@ -22,12 +22,7 @@
 
 #include <gtest/gtest.h>
 
-// Temporary bypass of access modifiers to test internal ring buffer pointers
-#define private public
-#define protected public
 #include "../../udp_server/udp_server.hpp"
-#undef private
-#undef protected
 
 /**
  * @namespace ns_unit_test_ring_buffer 
@@ -47,7 +42,7 @@ namespace ns_unit_test_ring_buffer {
         // Simulate initial buffer
         uint8_t* init_packet_ptr = nullptr;
         packet_manager.advance_write_pointer(0, init_packet_ptr);
-        EXPECT_EQ( init_packet_ptr, packet_manager.mdata )
+        EXPECT_EQ( init_packet_ptr, packet_manager.data() )
             << "The init pointer is not equal mdata[0].";
 
         // Simulate writing a 256-byte packet (e.g., the decreasing sequence from your script)
@@ -70,7 +65,7 @@ namespace ns_unit_test_ring_buffer {
         EXPECT_EQ( third_packet_ptr , init_packet_ptr + first_packet_size + second_packet_size + third_packet_size )
             << "The third pointer is not equal mdata[first_size + second_size + third_size + 1].";
 
-        EXPECT_EQ( third_packet_ptr , packet_manager.mdata )
+        EXPECT_EQ( third_packet_ptr , packet_manager.data() )
             << "The third_packet_ptr pointer is not equal mdata";
     }
 
@@ -90,7 +85,7 @@ namespace ns_unit_test_ring_buffer {
         packet_manager.advance_write_pointer(maximum_capacity, wrapped_packet_ptr );
 
         ASSERT_NE(wrapped_packet_ptr , nullptr);
-        EXPECT_EQ(wrapped_packet_ptr, base_buffer_ptr + maximum_capacity )
+        EXPECT_EQ(wrapped_packet_ptr, base_buffer_ptr)
             << "Ring buffer failed to wrap around to the beginning of the memory space.";
     }
 
@@ -110,7 +105,7 @@ namespace ns_unit_test_ring_buffer {
         // Get the write pointer and copy the payload into the ring buffer
         uint8_t* write_ptr = nullptr;
         packet_manager.advance_write_pointer( 0, write_ptr );
-        ASSERT_EQ(write_ptr, (packet_manager.mdata))
+        ASSERT_EQ(write_ptr, (packet_manager.data()))
             << "The write pointer is not equal mdata[0].";
         std::memcpy(write_ptr, mock_payload.data(), mock_payload.size());
         packet_manager.advance_write_pointer( size_payload, write_ptr );

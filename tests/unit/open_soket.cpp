@@ -18,12 +18,7 @@
 
 #include <gtest/gtest.h>
 
-// Temporary bypass of access modifiers to test internal ring buffer pointers
-#define private public
-#define protected public
 #include "../../udp_server/udp_server.hpp"
-#undef private
-#undef protected
 
 namespace ns_unit_test_open_socket {
 
