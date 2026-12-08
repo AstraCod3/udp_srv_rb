@@ -1,4 +1,4 @@
-# UDP Server (Header-Only C++)
+# UDP Server and Ring Buffer (Header-Only C++)
 
 `⚙️ Build Debug: passing`<br>
 `🚀 Build Release: passing`<br>
